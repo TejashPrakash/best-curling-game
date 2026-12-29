@@ -1,79 +1,133 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
-import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Deterministic, DOM-free screenshot staging for ?shot=cover|aim|sweep|end.
+// Simulates real deliveries through the physics, AI, and rules engine from a fresh world.
+import { planAiShot } from './ai.js';
+import { PHYSICS, STEP, TEAM } from './config.js';
+import { createRandom } from './random.js';
+import { PHASE } from './world.js';
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
-const SAMPLE = 1 / 30;
-const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
-
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
-  const player = state.player;
-  for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
-    }
+function settleCurrentDelivery(world, sweepFromY = Infinity, maxSteps = 1200) {
+  for (let i = 0; i < maxSteps; i += 1) {
+    if (world.state.phase !== PHASE.SLIDING) break;
+    const active = world.state.stones.find((s) => s.id === world.state.deliveredStoneId);
+    const shouldSweep = Boolean(active && active.active && active.y >= sweepFromY);
+    world.step(STEP, {
+      aimDelta: 0,
+      pointerAimX: null,
+      spinToggle: 0,
+      weightSet: null,
+      throwRequested: false,
+      sweeping: shouldSweep,
+    });
   }
-  return Infinity;
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
-  }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
-  const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
-  let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
+function playAiEnd(world, aiRandom) {
+  for (let safety = 0; safety < 18; safety += 1) {
+    if (world.state.phase === PHASE.END_SUMMARY || world.state.phase === PHASE.MATCH_OVER) break;
+    if (world.state.phase === PHASE.AIM || world.state.phase === PHASE.AI_THINK) {
+      const plan = planAiShot(world.state, aiRandom);
+      world.deliverStone(plan.aimX, plan.weight, plan.spin, plan);
+    }
+    while (world.state.phase === PHASE.SLIDING) {
+      world.step(STEP, null);
     }
   }
-  return best;
+}
+
+function deliverPair(world, shots) {
+  for (let i = 0; i < shots.length; i += 1) {
+    const s = shots[i];
+    world.state.turn = s.team;
+    world.deliverStone(s.aimX, s.weight, s.spin, null);
+    settleCurrentDelivery(world, s.sweepFromY ?? Infinity);
+  }
+}
+
+const MID_END_HOUSE = [
+  { team: TEAM.FIRTH, aimX: -1.02, weight: 0.502, spin: 1 },
+  { team: TEAM.EMBERS, aimX: 1.28, weight: 0.506, spin: -1 },
+  { team: TEAM.FIRTH, aimX: -0.78, weight: 0.34, spin: 1 },
+  { team: TEAM.EMBERS, aimX: -1.48, weight: 0.502, spin: 1 },
+  { team: TEAM.FIRTH, aimX: 0.88, weight: 0.52, spin: -1 },
+];
+
+// End 4 cover layout: 2 red and 2 blue stones in the 12-foot house + 1 red and 1 blue wing guard,
+// leaving a clean draw channel down the left-centre for the swept stone in play.
+const COVER_END4_HOUSE = [
+  { team: TEAM.FIRTH, aimX: -0.45, weight: 0.512, spin: 1 },   // Blue in right-centre 4/8-ft
+  { team: TEAM.EMBERS, aimX: 0.52, weight: 0.502, spin: -1 },  // Red in left-centre 4-ft
+  { team: TEAM.FIRTH, aimX: 1.65, weight: 0.495, spin: -1 },   // Blue in right 8-ft
+  { team: TEAM.EMBERS, aimX: -1.62, weight: 0.508, spin: 1 },  // Red in left 8-ft
+  { team: TEAM.FIRTH, aimX: 1.68, weight: 0.345, spin: -1 },   // Blue guard on right wing
+  { team: TEAM.EMBERS, aimX: -2.05, weight: 0.34, spin: 1 },   // Red guard on left wing
+];
+
+function deliverUntilPosition(world, aimX, weight, spin, sweepStartY, stopAtY) {
+  world.deliverStone(aimX, weight, spin, null);
+  for (let i = 0; i < 900; i += 1) {
+    if (world.state.phase !== PHASE.SLIDING) break;
+    const stone = world.state.stones.find((s) => s.id === world.state.deliveredStoneId);
+    if (!stone || !stone.active) break;
+    const sweeping = stone.y >= sweepStartY;
+    world.step(STEP, {
+      aimDelta: 0,
+      pointerAimX: null,
+      spinToggle: 0,
+      weightSet: null,
+      throwRequested: false,
+      sweeping,
+    });
+    if (stone.y >= stopAtY) break;
+  }
 }
 
 /**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
+ * Stage one of the deterministic scenes (`cover`, `aim`, `sweep`, `end`) on `world`
+ * and return `{ screen }` for the renderer. Completely DOM-free.
  */
 export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
-    return { screen: SCREEN_TITLE, best: 0 };
+  const aiRandom = createRandom(11);
+  world.resetMatch();
+
+  if (name === 'end') {
+    playAiEnd(world, aiRandom);
+    return { screen: 'play' };
   }
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+
+  // Play End 1 naturally via real AI & physics.
+  playAiEnd(world, aiRandom);
+  if (world.state.phase === PHASE.END_SUMMARY) world.advanceToNextEnd();
+
+  if (name === 'cover') {
+    // Play Ends 2 and 3 to reach End 4 of 4 with a non-level score (Embers 5 — 3 Firth).
+    playAiEnd(world, aiRandom);
+    if (world.state.phase === PHASE.END_SUMMARY) world.advanceToNextEnd();
+    playAiEnd(world, aiRandom);
+    if (world.state.phase === PHASE.END_SUMMARY) world.advanceToNextEnd();
+
+    // Build End 4 house with 2 red & 2 blue in the 12-foot + 1 red & 1 blue guard.
+    deliverPair(world, COVER_END4_HOUSE);
+    world.state.turn = TEAM.EMBERS;
+    deliverUntilPosition(world, -0.82, 0.508, 1, 22.0, 36.8);
+    return { screen: 'play' };
   }
-  const over = world.state.lives === 0;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+
+  // End 2 for `aim` and `sweep`.
+  deliverPair(world, MID_END_HOUSE);
+
+  if (name === 'aim') {
+    world.state.turn = TEAM.EMBERS;
+    world.state.phase = PHASE.AIM;
+    world.state.aimX = -1.32;
+    world.state.spin = 1;
+    world.state.weight = PHYSICS.drawWeightHint + 0.01;
+    world.state.previewDirty = true;
+    world.updatePreview();
+    return { screen: 'play' };
+  }
+
+  // `sweep`: End 2 draw-weight stone mid-slide with sweeping active and long visible brush trail.
+  world.state.turn = TEAM.EMBERS;
+  deliverUntilPosition(world, -0.86, 0.508, 1, 23.5, 35.5);
+  return { screen: 'play' };
 }

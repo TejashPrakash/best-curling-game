@@ -1,50 +1,50 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
+// Boot and main fixed-timestep game loop for Frostmere Curling Club.
+// Supports ?seed=N for deterministic AI and ?shot=cover|aim|sweep|end for staged renders.
+import { STEP, TEAM } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { createAudio } from './audio.js';
+import { createInput, UI_ACTION } from './input.js';
+import { drawEndSummaryCard, drawHud, drawMatchOverCard, drawPausedScreen, drawTitleScreen } from './hud.js';
+import { createRenderer } from './render.js';
 import { stageShot } from './shots.js';
+import { createWorld, EVENT, PHASE } from './world.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
 const MAX_FRAME = 0.25;
 
 const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
+const shotName = params.get('shot');
 const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
 const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
 
 const canvas = document.getElementById('game');
-const status = document.getElementById('status');
+const statusEl = document.getElementById('status');
+
 const world = createWorld(createRandom(seed));
 const renderer = createRenderer(canvas);
+const audio = createAudio();
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
-}
+function renderScene(screen, dragState) {
+  renderer.beginFrame();
+  renderer.drawSheet(world.state, dragState);
+  renderer.drawMinimap(world.state);
+  drawHud(renderer.ctx, world.state, screen, renderer.tartanPattern);
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
+  if (screen === 'title') {
+    drawTitleScreen(renderer.ctx, renderer.tartanPattern);
+  } else if (screen === 'paused') {
+    drawPausedScreen(renderer.ctx);
+  } else if (world.state.phase === PHASE.END_SUMMARY) {
+    drawEndSummaryCard(renderer.ctx, world.state);
+  } else if (world.state.phase === PHASE.MATCH_OVER) {
+    drawMatchOverCard(renderer.ctx, world.state);
   }
 }
 
 function runShot(name) {
-  const scene = stageShot(name, world);
+  const staged = stageShot(name, world);
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderScene(staged.screen, null);
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -53,82 +53,120 @@ function runShot(name) {
 }
 
 function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
+  const input = createInput(canvas, renderer.clientToLogical);
+  let screen = 'title';
   let accumulator = 0;
   let last = performance.now();
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
+  function announce(msg) {
+    statusEl.textContent = msg;
   }
 
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
+  function handleUi() {
+    const actions = input.takeUiActions();
+    if (actions === UI_ACTION.NONE) return;
+    audio.unlock();
 
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
+    if (actions & UI_ACTION.PAUSE) {
+      if (screen === 'play') {
+        screen = 'paused';
+        audio.stopContinuous();
+        announce('Game paused.');
+      } else if (screen === 'paused') {
+        screen = 'play';
+        announce('Game resumed.');
+      }
       return;
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+
+    if (actions & UI_ACTION.RESTART && screen === 'play' && world.state.phase === PHASE.MATCH_OVER) {
+      world.resetMatch();
+      accumulator = 0;
+      announce('New match started. End 1 of 4.');
+      return;
+    }
+
+    if (actions & UI_ACTION.CONFIRM) {
+      if (screen === 'title') {
+        world.resetMatch();
+        screen = 'play';
+        accumulator = 0;
+        announce('Frostmere Curling Club. End 1 of 4.');
+      } else if (screen === 'paused') {
+        screen = 'play';
+        announce('Game resumed.');
+      } else if (screen === 'play' && world.state.phase === PHASE.END_SUMMARY) {
+        world.advanceToNextEnd();
+        announce(`End ${world.state.end} started.`);
+      } else if (screen === 'play' && world.state.phase === PHASE.MATCH_OVER) {
+        world.resetMatch();
+        announce('New match started. End 1 of 4.');
+      }
+    }
+  }
+
+  function stepOnce() {
+    const sample = input.sampleWorldInput(STEP);
+    const events = world.step(STEP, sample);
+
+    if (events & EVENT.CLACK) {
+      audio.playClack(world.state.lastHitSpeed);
+    }
+    if (events & (EVENT.END_DONE | EVENT.MATCH_DONE)) {
+      const pts = world.state.endResult ? world.state.endResult.points : 0;
+      audio.playScoreChime(pts);
+      audio.stopContinuous();
+      announce(
+        world.state.phase === PHASE.MATCH_OVER
+          ? `Match complete. Embers ${world.state.scores[TEAM.EMBERS]}, Firth ${world.state.scores[TEAM.FIRTH]}.`
+          : `End ${world.state.end} complete. Embers ${world.state.scores[TEAM.EMBERS]}, Firth ${world.state.scores[TEAM.FIRTH]}.`,
+      );
+    }
+    if (events & EVENT.HOGGED) {
+      announce('Stone hogged and removed.');
+    }
+
+    if (world.state.phase === PHASE.SLIDING) {
+      const activeStone = world.state.stones.find((s) => s.id === world.state.deliveredStoneId && s.active);
+      const speed = activeStone ? Math.hypot(activeStone.vx, activeStone.vy) : 0;
+      audio.updateContinuous(speed, world.state.sweep.active, world.state.sweep.phase);
+    } else {
+      audio.stopContinuous();
+    }
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
-    handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
+
+    input.syncContext(screen, world.state.phase, world.state.weight);
+    handleUi();
+
+    if (screen === 'play') {
+      while (accumulator >= STEP) {
+        stepOnce();
         accumulator -= STEP;
       }
     } else {
       accumulator = 0;
+      audio.stopContinuous();
     }
-    renderer.draw(world.state, screen, best);
+
+    renderScene(screen, input.dragState);
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
+    if (document.hidden && screen === 'play') {
+      screen = 'paused';
+      audio.stopContinuous();
+      announce('Game paused.');
     }
   });
 
-  announce('Block Dodger. Press Space or click to start.');
+  announce('Frostmere Curling Club. Press Space or click to play.');
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
+if (shotName) runShot(shotName);
 else runGame();
